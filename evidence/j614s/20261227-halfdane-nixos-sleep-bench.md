@@ -186,9 +186,10 @@ Same method (`rtcwake -d rtc1 -m mem -s 20`), only the radio state changed.
 
 The immediate wakes had `MBSW 00 20` and the full ones `MBSE 0x10650`.
 With a Bluetooth device connected and Wi-Fi on, the cycles alternated between an immediate wake and a full sleep.
+The follow-up below shows that the alternation was a reconnect race of the trackpad, not a state of the radio.
 With the Bluetooth radio off (sd run), with Wi-Fi off and no device (wifi-off run) and with the radio on but no device connected and Wi-Fi on (bt-nodev run), all 11 cycles slept the full time.
 So in these runs only a connected Bluetooth device was followed by immediate wakes.
-Not run: a device connected with Wi-Fi off.
+Not run in this section: a device connected with Wi-Fi off (see the follow-up below).
 
 ### SD card across sleep
 
@@ -213,6 +214,55 @@ The first cycle returned within a second with no logged wake source.
 The only lines that match error, fail or warn patterns are the same two on every cycle: an RTKit syslog message from the DCP (`IOAVVideoInterface open failed` and `power_down_M3: request mode change: Auto`).
 Both also appear on the cycles that slept the full time and no display problem followed.
 On deep sleep the Wi-Fi driver also logs `WoWLAN wakes only from suspend-to-idle here, sleeping without it` (open as linux#6376).
+
+### Immediate wake follow-up (2026-12-27 evening to 2026-12-28 morning)
+
+Kernel `7.4.0-aurora22`, aura stage 2 `1.0.0b23.2-2-gf9939cd4`, stub 27.2, on battery, Wi-Fi on unless stated, one Bluetooth trackpad as the only connected device.
+Same `rtcwake -d rtc1 -m mem -s 20` method, but a script waits until the trackpad reports `Connected: yes` before every cycle and logs the connection state right before `rtcwake` and 1 s and 8 s after the resume.
+After every resume the trackpad is disconnected and needs 12 to 14 s to reconnect.
+
+The alternation of the first runs was a reconnect race.
+The next suspend often started before the trackpad was back, and a suspend without a connected device always slept the full time.
+With the trackpad connected before every cycle:
+
+| Run | Module | Cycles | Immediate (`MBSW 00 20`) | Full sleep (RTC) | Trackpad before the cycle |
+| --- | --- | --- | --- | --- | --- |
+| stock, no waits, 10 s pause | stock | 8 | 4 (alternating) | 4 | not measured |
+| stock | stock | 8 | 8 | 0 | connected |
+| stock with debug prints | stock logic | 8 | 8 | 0 | connected |
+| Wi-Fi radio off | stock | 6 | 5 | 1 | connected |
+| Wi-Fi radio off | stock | 7 | 0 | 7 | not reconnected after 30 s |
+| candidate fix (linux `7ff14f23b30e`, driver hunk) | patched | 8 | 5 | 3 | connected |
+| candidate fix with debug prints | patched | 16 | 14 | 2 | connected |
+
+The Wi-Fi off result shows the immediate wake does not need Wi-Fi, and WoWLAN is disabled anyway (`iw phy phy30 wowlan show`).
+The suspended time of an immediate wake is 0.1 to 0.2 s by `CLOCK_BOOTTIME - CLOCK_MONOTONIC`.
+`/sys/power/pm_wakeup_irq` reads 63 after RTC wakes and is empty after the immediate ones, so those wakes come from the SMC and not from a Linux interrupt.
+The `hci_bcm4377` log `post-sleep before reset: bootstage 0, RTI 0` was the same after the immediate and the full wakes (30 resumes checked).
+
+Candidate fix: the linux fork commit `7ff14f23b30e` (hci_bcm4377.c only) keeps the Bluetooth wake filters and PCI PME off in deep sleep.
+It was built as an out-of-tree module against the stock kernel's build tree and loaded with `insmod` (the aurora kernel does not build from source with any patch because the apfs module fails to compile against 7.4.0).
+The debug prints showed what it targets, and that it ran on every patched cycle:
+
+| | Stock | Patched |
+| --- | --- | --- |
+| `bcm4377_hci_wakeup` | `device_may_wakeup=1 target=3 via_fw=1`, so the wake filters are armed in deep sleep | `may=0` |
+| `__bcm4377_suspend` | `wake=1 may=0 state_saved=0` | `wake=1 may=0` |
+| `suspend_noirq` | none | entered with `state_saved=0 wake_armed=0`, no PCI save error |
+| controller interrupts during suspend | about 9, `armed=0` | about 9, `armed=0` |
+
+The prints were identical on the immediate and on the full cycles, so nothing in this driver explains the difference.
+Full sleeps: patched 5 of 24, stock 0 of 16 with Wi-Fi on (Fisher exact p 0.07) and 1 of 22 including the Wi-Fi off cycles (p 0.19).
+That is weak at best.
+
+Conclusion so far: a connected Bluetooth device before a deep suspend causes an immediate `wifibt` wake on this Mac, with Wi-Fi on or off, and the candidate fix does not remove it.
+The linux#8782 discussion points to the SMC dark wake (`apple_smc_dark_wake()` in `drivers/mfd/macsmc.c`), which should put a `wifibt`-only wake back to sleep.
+It cannot do that on `aurora22` to `aurora26`: they lack the T6040 wake source names (draft linux#8758) and the J614s wake reasons (draft linux#8847), and 7.4 also needs `apple,dark-wake-reasons` with `wifibt` for this board.
+The live device tree here has neither `apple,wake-reason-names` nor `apple,dark-wake-reasons`.
+Not retested with a build that has them.
+
+Separate finding: two of the suspends in this follow-up failed with `Freezing user space processes failed after 20.004 seconds (1 tasks refusing to freeze)`.
+The task was an application reading a file on an rclone WebDAV FUSE mount while the network was still reconnecting after an immediate wake.
 
 ## HDMI output
 
@@ -285,7 +335,7 @@ Not tested here: HDMI audio (the monitor has a headphone jack but no cable was a
 
 ## Camera
 
-There is no camera on this installation.
+On the kernel and aura of the first run there was no camera on this installation (fixed later, see the retest below).
 It never worked here, including on the original install before the user's own NixOS configuration (libcamera `cam` listed nothing and Cheese did not work), while the camera works in macOS on this Mac.
 
 | Check | Result |
@@ -297,6 +347,23 @@ It never worked here, including on the original install before the user's own Ni
 
 `t6040-j614s.dts` at this kernel commit defines an `&isp` node with `isp_j614_*` memory regions that the loader is meant to reserve before enabling the camera.
 Tracked in linux#8785.
+
+### Camera retest (2026-12-28)
+
+After `aurora-update` to the then current `channel-testing` the camera works.
+Kernel `7.4.0-aurora22`, aura stage 2 `1.0.0b23.2-2-gf9939cd4`, stage 1 `1.0.0b23`, os-fw stub 27.2 (unchanged).
+
+| Check | Result |
+| --- | --- |
+| V4L2 devices | `/dev/video0` exists next to `/dev/video10` to `/dev/video19` |
+| `apple-isp` driver | bound to `580000000.isp`, `capture_active` is 0 while idle |
+| PipeWire | "MacBook Pro Camera" is listed as a V4L2 source |
+| Capture | Cheese shows live frames from the camera |
+
+The cause was in the loader: `dt_finish_j614s_isp()` in aura accepted only the 26.6.2 firmware layout.
+Aura commit `831207e294` ("kboot: hand off the J614s ISP on 27.2 installation stubs") is part of `1.0.0b23.2-2-gf9939cd4` but not of the `v1.0.0b23.2` tag.
+The open pull request aura#967 carries the same change and no longer applies on that source.
+The missing `isp` node of the first run was not investigated separately.
 
 ## Rows re-run on this kernel
 
